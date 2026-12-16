@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -31,6 +32,7 @@ const (
 	logKeyResponse      = "response"
 	logKeyTraceId       = "traceId"
 	logKeyError         = "error"
+	logKeyVerifierLog   = "verifierLog"
 
 	preHookName  = "before"
 	postHookName = "after"
@@ -127,11 +129,7 @@ func (s *datapathPluginServer) InstrumentCollection(ctx context.Context, req *da
 	logger := s.logger.With(logKeyTraceId, req.GetCookie())
 
 	if err := loadAndPin(req.GetAttachmentContext(), req.GetHooks(), req.GetPins()); err != nil {
-		logger.Error("InstrumentCollection()",
-			logKeyCiliumVersion, ciliumVersion(ctx),
-			logKeyRequest, req,
-			logKeyError, err,
-		)
+		logger.Error("InstrumentCollection()", instrumentErrorLogAttrs(ciliumVersion(ctx), req, err)...)
 
 		return nil, err
 	} else {
@@ -142,6 +140,19 @@ func (s *datapathPluginServer) InstrumentCollection(ctx context.Context, req *da
 	}
 
 	return &datapathplugins.InstrumentCollectionResponse{}, nil
+}
+
+func instrumentErrorLogAttrs(ciliumVer string, req *datapathplugins.InstrumentCollectionRequest, err error) []any {
+	attrs := []any{
+		logKeyCiliumVersion, ciliumVer,
+		logKeyRequest, req,
+		logKeyError, err,
+	}
+	if ve, ok := errors.AsType[*ebpf.VerifierError](err); ok {
+		attrs = append(attrs, logKeyVerifierLog, fmt.Sprintf("%+v", ve))
+	}
+
+	return attrs
 }
 
 func ciliumVersion(ctx context.Context) string {

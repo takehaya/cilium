@@ -131,6 +131,17 @@ datapath reinitialization. Bump the ``version`` string if you upgrade your
 plugin and want Cilium to reinitialize; Cilium will not reinitialize the
 datapath if your plugin's pod shuts down or is replaced.
 
+.. note::
+
+   Cilium does not validate ``spec.version`` over the plugin's gRPC socket;
+   updating ``version`` immediately triggers reinitialization against whichever
+   plugin process is currently listening on ``plugin.sock``. Wait for the
+   plugin ``DaemonSet`` rollout to finish on all nodes before bumping
+   ``spec.version`` (or delete the ``CiliumDatapathPlugin`` resource, roll out
+   the new ``DaemonSet``, and recreate the resource once the new pods are
+   ready). Otherwise, Cilium may reinitialize against a terminating pod and
+   leave the previous BPF hooks attached.
+
 Talking To Cilium
 =================
 
@@ -212,7 +223,7 @@ compromised cluster at a level similar to cluster admin.
 Putting It All Together: Example Plugin
 =======================================
 
-Cilium provides an `example plugin <https://github.com/cilium/cilium/examples/datapath-plugin>`_
+Cilium provides an `example plugin <https://github.com/cilium/cilium/tree/main/examples/datapath-plugin>`_
 that illustrates how to instrument each kind of collection and program. To
 deploy it, make sure that datapath plugins :ref:`are enabled<enabling_datapath_plugins>`
 in your kind cluster then run the following commands:
@@ -288,6 +299,41 @@ tail call internally. Execution flow will always return to the dispatcher once
 the last tail call in the chain returns and its return value will be handed
 to the dispatcher. This works because each subprogram gets its own stack frame
 and tail calls only unwind the current stack frame.
+
+Implementation Considerations
+=============================
+
+* **Cilium BPF headers and unaligned ``memcpy``**: When hook programs are
+  compiled against Cilium's ``bpf/include`` headers (as in the example plugin),
+  ``bpf/builtins.h`` overrides ``memcpy`` and ``__builtin_memcpy`` and emits
+  ``__throw_build_bug()`` (compiled to ``__bpf_trap``) if alignment or constant
+  size assumptions are not satisfied, such as copying unaligned fields from
+  packet headers. The kernel verifier rejects ``__bpf_trap`` at load time;
+  format ``*ebpf.VerifierError`` with ``%+v`` in plugin logs to inspect the
+  full verifier output, and use explicit byte loads or ``ctx_load_bytes`` when
+  parsing unaligned packet data.
+
+* **Map scope and unattached entrypoints**: If a plugin loads a separate
+  ``ebpf.Collection`` per hooked target program (as the example plugin does to
+  populate a per-target ``attachment_context`` variable), any unpinned map in
+  the ``CollectionSpec`` is instantiated independently for every hooked
+  program. In addition, ``PrepareCollection`` lists every program in a
+  collection spec, including ``/entry`` programs that Cilium may not attach to
+  a device in the active datapath mode (such as ``cil_to_container`` or unused
+  host collection entrypoints). Pin maps to a shared BPFFS path when sharing
+  state across hooks, and filter ``PrepareCollection`` responses to the
+  specific entrypoints your plugin needs.
+
+* **Packet addresses across ``PRE`` and ``POST`` hooks**: ``PRE`` hooks observe
+  packets before the target Cilium program executes, while ``POST`` hooks and
+  downstream programs observe any packet rewrites Cilium performed. For
+  example, when per-packet load balancing translates a Kubernetes ``Service``
+  ``ClusterIP`` (such as with ``socketLB.hostNamespaceOnly=true``), the ``PRE``
+  hook on the client pod's ``cil_from_container`` program sees the
+  ``ClusterIP`` destination, whereas the ``POST`` hook and hooks on node or
+  backend programs see the backend pod IP (with reverse translation applied on
+  return in ``cil_from_netdev``). Plugins correlating flows across multiple
+  hook points by 5-tuple must account for NAT along the path.
 
 Known Limitations
 =================
